@@ -2,16 +2,19 @@
 
 # This script resets the password of a local user account and requires a change at next login.
 # Runs as root (MDM). Mac counterpart of Windows/reset-user-password.ps1.
+#
+# macOS will not let root alone change the password of a user with a SecureToken
+# (almost every real user on Apple Silicon or with FileVault). For those users an
+# admin account that also has a SecureToken must authorize the reset.
 
 # !!!SET USERNAME!!!
-username="test"
+username=""
 # !!!SET PASSWORD!!!
 password="changeme"
 
-# Optional: an admin account with a SecureToken. Needed to keep the FileVault
-# unlock password in sync when the target user has a SecureToken. Leave blank to skip.
+# Admin account with a SecureToken. Required when the target user has a SecureToken.
 # !!!SET ADMIN USERNAME!!!
-adminUser=""
+adminUser="localadmin"
 # !!!SET ADMIN PASSWORD!!!
 adminPassword=""
 
@@ -20,6 +23,12 @@ adminAccount="localadmin"
 # Guard: must run as root
 if [ "$(id -u)" -ne 0 ]; then
     echo "This script must run as root."
+    exit 1
+fi
+
+# Guard: required values must be set
+if [ -z "$username" ] || [ -z "$password" ]; then
+    echo "Set username and password at the top of the script."
     exit 1
 fi
 
@@ -42,30 +51,56 @@ if [ -z "$uid" ] || [ "$uid" -lt 500 ]; then
     exit 1
 fi
 
-# Check SecureToken status. Resetting without an admin's credentials leaves
-# the FileVault unlock password and SecureToken on the old password.
-tokenStatus=$(sysadminctl -secureTokenStatus "$username" 2>&1)
-hasToken=false
-if echo "$tokenStatus" | grep -q "ENABLED"; then
-    hasToken=true
-fi
+# Returns 0 if the given user has a SecureToken
+has_secure_token() {
+    sysadminctl -secureTokenStatus "$1" 2>&1 | grep -q "is ENABLED"
+}
+
+# Clear any pending "change at next login" flag from an earlier run.
+# While it is set, the password check below fails even when the reset worked.
+pwpolicy -u "$username" -setpolicy "newPasswordRequired=0" > /dev/null 2>&1
 
 # Reset the password
-if [ "$hasToken" = true ] && [ -n "$adminUser" ] && [ -n "$adminPassword" ]; then
-    echo "'$username' has a SecureToken. Resetting with admin '$adminUser' to keep FileVault in sync."
-    sysadminctl -resetPasswordFor "$username" -newPassword "$password" \
-        -adminUser "$adminUser" -adminPassword "$adminPassword" 2>&1
-else
-    if [ "$hasToken" = true ]; then
-        echo "WARNING: '$username' has a SecureToken but no admin credentials were set."
-        echo "WARNING: The login password will change, but the FileVault unlock password may stay the old one."
+if has_secure_token "$username"; then
+    echo "'$username' has a SecureToken. An admin with a SecureToken must authorize the reset."
+
+    if [ -z "$adminUser" ] || [ -z "$adminPassword" ]; then
+        echo "ERROR: adminUser and adminPassword are not set. Root cannot reset a SecureToken user's password."
+        echo "Admins on this Mac with a SecureToken (use one of these as adminUser):"
+        found=false
+        for member in $(dscl . -read /Groups/admin GroupMembership 2>/dev/null | cut -d' ' -f2-); do
+            if [ "$member" != "root" ] && [ "$member" != "$username" ] && has_secure_token "$member"; then
+                echo "  $member"
+                found=true
+            fi
+        done
+        [ "$found" = false ] && echo "  (none besides '$username')"
+        exit 1
     fi
-    dscl . -passwd "/Users/$username" "$password"
+    if ! dscl . -read "/Users/$adminUser" > /dev/null 2>&1; then
+        echo "ERROR: admin account '$adminUser' does not exist."
+        exit 1
+    fi
+    if ! has_secure_token "$adminUser"; then
+        echo "ERROR: admin account '$adminUser' has no SecureToken, so it cannot authorize the reset."
+        echo "Use an admin that does (check with: sysadminctl -secureTokenStatus <user>)."
+        exit 1
+    fi
+    if ! dscl . -authonly "$adminUser" "$adminPassword" > /dev/null 2>&1; then
+        echo "ERROR: the password for admin '$adminUser' is wrong."
+        exit 1
+    fi
+
+    resetOutput=$(sysadminctl -resetPasswordFor "$username" -newPassword "$password" \
+        -adminUser "$adminUser" -adminPassword "$adminPassword" 2>&1)
+else
+    resetOutput=$(dscl . -passwd "/Users/$username" "$password" 2>&1)
 fi
 
 # sysadminctl exits 0 even on failure, so verify the new password directly
 if ! dscl . -authonly "$username" "$password" > /dev/null 2>&1; then
     echo "Failed to reset the password for '$username'. The new password does not authenticate."
+    [ -n "$resetOutput" ] && echo "Output: $resetOutput"
     exit 1
 fi
 
